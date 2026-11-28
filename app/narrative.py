@@ -29,6 +29,8 @@ def summarize(data: dict) -> str:
     rows=data.get('rows') or []
     columns=list(data.get('columns') or [])
     count=int(data.get('row_count',len(rows)))
+    capped=bool(data.get('truncated'))
+    shown=f'فقط {_fa(count)} ردیف نخست به دلیل سقف ایمنی نمایش داده شده‌اند؛ نتیجه کامل نیست.' if capped else f'جدول کامل شامل {_fa(count)} ردیف است.'
     if not rows:
         return 'برای این پرسش در داده‌های ثبت‌شده ردیفی پیدا نشد؛ نتیجه‌ای حدس زده نشده است.'
     # Prefer the two top displayed, readable entities in any query with a numeric metric.
@@ -46,12 +48,12 @@ def summarize(data: dict) -> str:
                 name=_fa(row[label_idx])+(f' ({_fa(row[club_idx])})' if club_idx is not None else '')
                 snippets.append(f'{name} با {_fa(row[metric_idx])} {unit}')
             text=' و '.join(snippets)
-            return f'بر اساس ردیف‌های دیتابیس، {text} در نتایج دیده می‌شوند. جدول کامل شامل {_fa(count)} ردیف است.'
+            return f'بر اساس ردیف‌های دیتابیس، {text} در نتایج دیده می‌شوند. {shown}'
     # A single aggregate or multi-field match: expose observed labels + values.
     first=rows[0]
     if len(first)==len(columns):
         details=', '.join(f'{_TERMS.get(col.casefold(), col.replace("_"," "))}: {_fa(val)}'
                           for col,val in list(zip(columns,first))[:6])
-        suffix=(f'؛ در مجموع {_fa(count)} ردیف ثبت شده است.' if count>1 else '.')
+        suffix=('؛ '+shown if capped else f'؛ در مجموع {_fa(count)} ردیف ثبت شده است.' if count>1 else '.')
         return f'طبق داده‌های ثبت‌شده، {details}{suffix}'
     return f'پاسخ از {_fa(count)} ردیف واقعی دیتابیس به دست آمده است.'

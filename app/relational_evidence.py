@@ -1,0 +1,221 @@
+"""Conservative relational report enrichment, never benchmark-aware.
+
+Recognize simple SELECTs over documented observation relations. Add only
+attributes connected through known many-to-one keys, or group an existing
+DISTINCT identity listing by those same identities. Preserve existing SQL
+filters and measures. Unsupported syntax is deliberately left to the planner.
+"""
+from dataclasses import dataclass
+import re
+from .normalizer import _projection_end, _projections, _top_level_clauses
+from .query_plan import derive_query_plan
+from .report_layout import same_projection
+from .db import RejectedSQL
+
+_ID = r'[A-Za-z_]\w*'
+_REF = rf'({_ID})\.({_ID})'
+# Direct observation-to-dimension relationships from schema.sql, not examples.
+_PERSON_OBSERVATIONS = {'v_player_minutes': 'player_id', 'lineup': 'player_id',
+                        'match_coach': 'coach_id'}
+
+@dataclass
+class Draft:
+    expressions: list
+    columns: list
+    source: str
+    where: str
+    suffix: str
+    relations: dict
+    distinct: bool
+
+
+def _parse(sql, data):
+    s=sql.strip().rstrip(';').strip()
+    if re.search(r'--|/\*|;|\b(?:UNION|INTERSECT|EXCEPT|WITH|WINDOW|OVER)\b',s,re.I):return None
+    start=re.match(r'^SELECT\s+(?:(DISTINCT)\s+)?',s,re.I)
+    if not start:return None
+    n=_projection_end(s[start.end():])
+    if n is None:return None
+    end=start.end()+n
+    exprs=[e.strip() for e in _projections(s[start.end():end])]
+    cols=list(data.get('columns',[]))
+    if not cols or len(cols)!=len(exprs) or len(set(cols))!=len(cols) or any(e=='*' or e.endswith('.*') for e in exprs):return None
+    # Find the top-level WHERE using the same lexical scanning logic by
+    # treating the FROM tail as a projection with a dedicated token scanner.
+    tail=s[end:]
+    depth=0; quote=None; where_at=None
+    i=0
+    while i<len(tail):
+        c=tail[i]
+        if quote:
+            if c==quote:
+                if i+1<len(tail) and tail[i+1]==quote:i+=2;continue
+                quote=None
+        elif c in "'\"`":quote=c
+        elif c=='(':depth+=1
+        elif c==')':depth-=1
+        elif depth==0 and re.match(r'\bWHERE\b',tail[i:],re.I):where_at=i;break
+        i+=1
+    clauses=_top_level_clauses(tail)
+    suffix_at=min(clauses.values(),default=len(tail))
+    src_end=min(where_at if where_at is not None else len(tail),suffix_at)
+    source=tail[:src_end].strip()
+    where=tail[src_end:suffix_at].strip()
+    suffix=tail[suffix_at:].strip()
+    # Flat explicit FROM/JOIN clauses only. No nested sources, comma joins,
+    # outer/cross/natural joins or arbitrary ON expressions.
+    first=re.match(rf'^FROM\s+"?({_ID})"?(?:\s+(?:AS\s+)?((?!JOIN\b){_ID}))?(?=\s+JOIN\b|\s*$)',source,re.I)
+    if not first:return None
+    relations={(first[2] or first[1]).lower():first[1].lower()}
+    rest=source[first.end():]
+    join=re.compile(rf'^\s+JOIN\s+"?({_ID})"?(?:\s+(?:AS\s+)?((?!ON\b){_ID}))?\s+ON\s+({_ID}\.{_ID})\s*=\s*({_ID}\.{_ID})(?=\s+JOIN\b|\s*$)',re.I)
+    while rest.strip():
+        m=join.match(rest)
+        if not m:return None
+        alias=(m[2] or m[1]).lower()
+        if alias in relations:return None
+        relations[alias]=m[1].lower()
+        rest=rest[m.end():]
+    if re.search(r'\b(?:ORDER|GROUP)\s+BY\s+\d+\b',suffix,re.I):return None
+    return Draft(exprs,cols,source,where,suffix,relations,bool(start[1]))
+
+
+def _alias(d, table):
+    aliases=[a for a,t in d.relations.items() if t==table]
+    return aliases[0] if len(aliases)==1 else None
+
+
+def _field(expr):
+    m=re.fullmatch(rf'{_REF}(?:\s+(?:AS\s+)?{_ID})?',expr,re.I)
+    return (m[1].lower(),m[2].lower()) if m else None
+
+
+def _link(d, left, key, right, rightkey):
+    # Match the already-executed FK equality, never an alias's spelling alone.
+    a=rf'\b{re.escape(left)}\.{key}\b'; b=rf'\b{re.escape(right)}\.{rightkey}\b'
+    return bool(re.search(rf'(?:{a}\s*=\s*{b}|{b}\s*=\s*{a})',d.source,re.I))
+
+
+def _unused(d, alias):
+    return alias not in d.relations and not re.search(rf'\b{alias}\b',' '.join(d.expressions)+' '+d.where+' '+d.suffix,re.I)
+
+
+def _query(expressions,source,where='',suffix='',distinct=False):
+    return ' '.join(x for x in ('SELECT '+('DISTINCT ' if distinct else '')+', '.join(expressions),source,where,suffix) if x)
+
+
+def _same_prefix(before,after):
+    # For capped reports only: a same-cardinality, many-to-one dimension
+    # enrichment preserves SQL grouping by construction; observed prefix is
+    # checked too. Do not claim to have observed the hidden rows.
+    if not before.get('truncated') or not after.get('truncated'):return False
+    return same_projection({**before,'truncated':False},{**after,'truncated':False},ordered=True)
+
+
+def _person_rank(d,plan):
+    if plan.intent!='rank' or d.distinct or len(d.expressions)<2:return None
+    if any(t=='team' for t in d.relations.values()) or any('team' in c.lower() or 'club' in c.lower() for c in d.columns):return None
+    if not _unused(d,'ev_club'):return None
+    for table,key in _PERSON_OBSERVATIONS.items():
+        obs=_alias(d,table); person=_alias(d,key.removesuffix('_id'))
+        if not obs or not person or not _link(d,obs,key,person,key):continue
+        if key.removesuffix('_id') not in plan.requested_entities:continue
+        group=re.match(rf'^GROUP\s+BY\s+(?:{obs}|{person})\.{key}\s+ORDER\s+BY\s+',d.suffix,re.I)
+        if not group or not re.fullmatch(rf'{person}\.name_fa', '.'.join(_field(d.expressions[0]) or ()),re.I):continue
+        # All non-label outputs must be aggregates, not SQLite arbitrary bare columns.
+        if not all(re.match(r'^(?:COUNT|SUM|AVG|MIN|MAX|TOTAL)\s*\(',e,re.I) for e in d.expressions[1:]):continue
+        exprs=[d.expressions[0],'GROUP_CONCAT(DISTINCT ev_club.name) AS club_name',*d.expressions[1:]]
+        source=d.source+f' JOIN team ev_club ON ev_club.team_id = {obs}.team_id'
+        return _query(exprs,source,d.where,d.suffix)
+    return None
+
+
+def _coach_history(d,plan):
+    # Temporal context on a unique identity-pair listing. Preserve the WHERE
+    # expression (including nested subqueries); match_coach has one row per
+    # match/team, and match_id joins a unique match.
+    if not d.distinct or len(d.expressions)!=2 or not any('temporal change' in f for f in plan.filters):return None
+    obs=_alias(d,'match_coach'); coach=_alias(d,'coach'); club=_alias(d,'team')
+    if not all((obs,coach,club)) or len(d.relations)!=3 or not _unused(d,'ev_match'):return None
+    if not (_link(d,obs,'coach_id',coach,'coach_id') and _link(d,obs,'team_id',club,'team_id')):return None
+    fields=[_field(e) for e in d.expressions]
+    if set(fields)!={(coach,'name_fa'),(club,'name')} and set(fields)!={(coach,'name_fa'),(club,'name_fa')}:return None
+    if d.suffix and not re.fullmatch(rf'ORDER\s+BY\s+{club}\.(?:name|name_fa)(?:\s+ASC)?',d.suffix,re.I):return None
+    exprs=[d.expressions[i] for i in sorted(range(2),key=lambda i:fields[i][0]!=club)]
+    exprs+=['MIN(ev_match.round) AS first_round','MAX(ev_match.round) AS last_round',f'COUNT(DISTINCT {obs}.match_id) AS matches']
+    source=d.source+f' JOIN "match" ev_match ON ev_match.match_id = {obs}.match_id'
+    return _query(exprs,source,d.where,f'GROUP BY {obs}.team_id, {obs}.coach_id ORDER BY {club}.{next(f[1] for f in fields if f[0]==club)}, first_round, {coach}.name_fa')
+
+
+def _event(d,plan,question):
+    # A goal-event detail report must distinguish its two club roles. Keep
+    # original filters/timing. Fixture round/date are descriptive, not keys;
+    # only replace their display when the user did not ask for them explicitly.
+    if 'own-goal event details' not in plan.requested_measures or d.distinct or d.suffix:return None
+    obs=_alias(d,'goal'); fixture=_alias(d,'match'); person=_alias(d,'player')
+    if not all((obs,fixture,person)) or not _link(d,obs,'match_id',fixture,'match_id') or not _link(d,obs,'player_id',person,'player_id'):return None
+    if not re.search(rf'\b{obs}\.is_own_goal\s*=\s*1\b',d.where,re.I):return None
+    fields=[_field(e) for e in d.expressions]
+    if any(f is None for f in fields):return None
+    credit=[a for a,t in d.relations.items() if t=='team' and _link(d,obs,'team_id',a,'team_id')]
+    own=[a for a,t in d.relations.items() if t=='team' and _link(d,obs,'scorer_team_id',a,'team_id')]
+    if len(credit)!=1 or len(own)>1 or (person,'name_fa') not in fields:return None
+    if not any(f[0]==credit[0] and f[1] in ('name','name_fa') for f in fields):return None
+    if not _unused(d,'ev_scorer_club'):return None
+    additions=[]; source=d.source
+    if not any(f in ((obs,'match_id'),(fixture,'match_id')) for f in fields):
+        if 'match_id' in d.columns:return None
+        additions.append(f'{obs}.match_id AS match_id')
+    if not any(f[0] in own and f[1] in ('name','name_fa') for f in fields):
+        if 'scorer_team' in d.columns:return None
+        if own:alias=own[0]
+        else:
+            alias='ev_scorer_club';source+=f' JOIN team {alias} ON {alias}.team_id = {obs}.scorer_team_id'
+        lang=next(f[1] for f in fields if f[0]==credit[0] and f[1] in ('name','name_fa'))
+        additions.append(f'{alias}.{lang} AS scorer_team')
+    if not additions:return None
+    # Check that every original fact is retained in a superset before shaping.
+    superset=_query(d.expressions+additions,source,d.where)
+    # Date/round remain if specifically requested; do not strip other fields.
+    explicit_time=re.search(r'\b(?:rounds?|weeks?|dates?|days?|when|chronolog\w*)\b|هفته|تاریخ|زمان',question,re.I)
+    keep=[i for i,f in enumerate(fields) if explicit_time or f not in ((fixture,'round'),(fixture,'match_date'))]
+    retained=[d.expressions[i] for i in keep]
+    combined=retained+additions
+    # Use known FK roles rather than column aliases for order.
+    def role(e):
+        f=_field(e)
+        if f in ((obs,'match_id'),(fixture,'match_id')):return 0
+        if f==(person,'name_fa'):return 10
+        if f and (f[0] in own or f[0]=='ev_scorer_club'):return 20
+        if f and f[0]==credit[0]:return 30
+        if f and f[0]==fixture:return 35
+        if f==(obs,'minute'):return 40
+        if f==(obs,'added_time'):return 41
+        return 50
+    final=_query(sorted(combined,key=role),source,d.where,f'ORDER BY {obs}.match_id, {obs}.minute, {obs}.added_time, {obs}.goal_id')
+    return superset,final
+
+
+def verified_relational_evidence(question,sql,data,runner):
+    """Return a sandbox-executed improvement and evidence type, or no change."""
+    if not data.get('rows'):return None
+    if re.search(r'\b(?:only\s+(?:the\s+)?(?:columns?|fields?|names?)|no\s+extra\s+(?:columns?|fields?))\b|فقط\s+(?:ستون|نام)|بدون\s+ستون\s+اضافی',question,re.I):return None
+    d=_parse(sql,data)
+    if not d:return None
+    plan=derive_query_plan(question)
+    try:
+        event=_event(d,plan,question)
+        if event and not data.get('truncated'):
+            superset,final=event
+            full=runner(superset)
+            if not same_projection(data,full):return None
+            after=runner(final)
+            if same_projection(after,full):return final,after,'event_key_and_roles'
+        candidate=_coach_history(d,plan) or _person_rank(d,plan)
+        if candidate:
+            after=runner(candidate)
+            ordered=plan.intent=='rank'
+            if same_projection(data,after,ordered=ordered):return candidate,after,'observation_context'
+            if ordered and _same_prefix(data,after):return candidate,after,'observation_context_capped_prefix'
+    except (RejectedSQL,ValueError,TypeError,KeyError):return None
+    return None
