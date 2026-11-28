@@ -16,6 +16,9 @@ from urllib.request import Request,urlopen
 
 ROOT=Path(__file__).resolve().parents[1]
 CASES=json.loads((ROOT/'data/eval_questions.json').read_text(encoding='utf8'))
+PROVENANCE_KEYS=('pipeline_sha256','runtime_config_sha256','provider_model','provider_base_url')
+NETWORK_ERRORS=(HTTPError,URLError,TimeoutError,OSError,http.client.HTTPException,ValueError)
+
 RANK_TERMS=['top','most','best','برتر','بیشترین','بهترین','صدرنشین']
 
 def normalize_row(v):
@@ -63,6 +66,43 @@ def _write_report(path: Path, doc: dict, *, markdown: bool = False) -> None:
     os.replace(part,path)
 
 
+def resume_prefix(doc, base, meta, cases):
+    """Keep the original response for every completed question, including FAILs."""
+    if doc.get('url')!=base or not doc.get('full_run') or doc.get('total')!=len(cases):
+        raise ValueError('Checkpoint is not a full evaluation of this URL')
+    if any(doc.get(k)!=meta.get(k) for k in PROVENANCE_KEYS):
+        raise ValueError('Deployment fingerprint or provider changed; start a fresh run')
+    if doc.get('status') not in ('in_progress','server_disconnected'):
+        raise ValueError('Checkpoint is not an interrupted evaluation')
+    rows=doc.get('results')
+    if not isinstance(rows,list) or len(rows)>len(cases) or doc.get('completed')!=len(rows):
+        raise ValueError('Invalid checkpoint length')
+    completed=[]
+    for i,r in enumerate(rows):
+        if r.get('id')!=cases[i]['id'] or r.get('question')!=cases[i]['question_en']:
+            raise ValueError('Checkpoint question order or wording differs')
+        if str(r.get('reason','')).startswith('HTTP/runtime error:'):
+            if i!=len(rows)-1:
+                raise ValueError('Unexpected transport error inside checkpoint')
+            break
+        if not isinstance(r.get('pass'),bool) or 'action' not in r:
+            raise ValueError('Missing response evidence in checkpoint')
+        completed.append(r)
+    return completed
+
+
+def fetch_meta(base):
+    with urlopen(base+'/health',timeout=12) as resp:
+        if resp.status!=200: raise OSError('Site is not healthy')
+    with urlopen(base+'/api/meta',timeout=12) as resp:
+        return json.load(resp)
+
+
+def retryable(ex):
+    if isinstance(ex,HTTPError): return ex.code in (408,429,500,502,503,504)
+    return isinstance(ex,(URLError,TimeoutError,OSError,http.client.HTTPException))
+
+
 def main():
     parser=argparse.ArgumentParser(description='Evaluate the actual HTTP pipeline, never using gold SQL in model prompts')
     parser.add_argument('url',help='Public HTTPS URL, or localhost for diagnostics')
@@ -70,10 +110,14 @@ def main():
     parser.add_argument('--from-case',dest='from_case',help='Run from this case onward, e.g. q13')
     parser.add_argument('--timeout',type=int,default=45,help='HTTP per-question timeout in seconds (default 45)')
     parser.add_argument('--transient-retries',type=int,default=1,choices=(0,1,2),help='Retry a model_unavailable response (default 1, max 2)')
+    parser.add_argument('--resume',action='store_true',help='Resume the full run from reports/eval_progress.json or eval_partial.json')
+    parser.add_argument('--network-retries',type=int,default=3,choices=range(6),help='Retry transient HTTP/network failures per question (default 3)')
     args=parser.parse_args()
     base=args.url.rstrip('/')
     if not base.startswith(('https://','http://localhost:','http://127.0.0.1:')):
         parser.error('Use the public HTTPS URL (or localhost for local diagnostics)')
+    if args.resume and (args.only or args.from_case):
+        parser.error('--resume is only for full evaluations')
     if args.only and args.from_case:
         parser.error('Use either --only or --from-case, not both')
     if not 3 <= args.timeout <= 180:
@@ -89,10 +133,11 @@ def main():
         if args.from_case not in ids: parser.error('Unknown starting case')
         cases=CASES[ids.index(args.from_case):]
     full_run=len(cases)==len(CASES)
-    with urlopen(base+'/health',timeout=12) as resp:
-        if resp.status!=200:raise SystemExit('Site is not healthy')
-    with urlopen(base+'/api/meta',timeout=12) as resp:
-        meta=json.load(resp)
+    try:
+        meta=fetch_meta(base)
+    except NETWORK_ERRORS as ex:
+        print('Cannot reach deployment; existing checkpoints untouched: '+str(ex),file=sys.stderr)
+        return 2
     fingerprint=meta.get('pipeline_sha256')
     if not isinstance(fingerprint,str) or len(fingerprint)!=64:
         raise SystemExit('Deployment has no source fingerprint: deploy the audited code before evaluation.')
@@ -102,6 +147,16 @@ def main():
     reports=[]
     out=ROOT/'reports'
     stamp=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
+    if args.resume:
+        path=out/'eval_progress.json'
+        if not path.exists(): path=out/'eval_partial.json'
+        try:
+            checkpoint=json.loads(path.read_text(encoding='utf8'))
+            reports=resume_prefix(checkpoint,base,meta,cases)
+            stamp=checkpoint['generated_at']
+        except (OSError,ValueError,KeyError,TypeError) as ex:
+            parser.error('Cannot resume: '+str(ex))
+        print(f'Resuming: retained {len(reports)}/{len(cases)} responses (including genuine FAILs).',flush=True)
     def document(status):
         return {'url':base,'generated_at':stamp,'status':status,'pipeline_sha256':fingerprint,
                 'runtime_config_sha256':runtime_config,
@@ -109,28 +164,49 @@ def main():
                 'full_run':full_run,'completed':len(reports),
                 'passed':sum(x['pass'] for x in reports),'total':len(cases),
                 'results':reports}
+    progress=out/('eval_progress.json' if full_run else 'eval_subset_progress.json')
+    partial=out/('eval_partial.json' if full_run else 'eval_subset_partial.json')
     # Progress file is diagnostic only. Incomplete or subset results must NOT
     # overwrite the full 17-question report used by submission packaging.
-    _write_report(out/'eval_progress.json',document('in_progress'))
-    for case in cases:
+    _write_report(progress,document('in_progress'))
+    for case in cases[len(reports):]:
         request=Request(base+'/api/ask',method='POST',headers={'Content-Type':'application/json'},
                         data=json.dumps({'question':case['question_en']},ensure_ascii=False).encode('utf8'))
         began=time.monotonic()
         disconnected=False
         attempts=0
+        network_failures=0
+        provider_retries=0
+        needs_meta_check=False
         try:
             while True:
                 attempts+=1
-                with urlopen(request,timeout=args.timeout) as response:
-                    obj=json.loads(response.read())
-                # Only an explicit transient provider failure is retried: no SQL
+                try:
+                    if needs_meta_check:
+                        current=fetch_meta(base)
+                        if any(current.get(k)!=meta.get(k) for k in PROVENANCE_KEYS):
+                            raise ValueError('Deployment changed during retry; start a fresh run')
+                        needs_meta_check=False
+                    with urlopen(request,timeout=args.timeout) as response:
+                        obj=json.loads(response.read())
+                    if not isinstance(obj,dict): raise ValueError('Invalid HTTP response object')
+                except NETWORK_ERRORS as ex:
+                    if not retryable(ex) or network_failures>=args.network_retries: raise
+                    network_failures+=1
+                    delay=min(20,2**network_failures)
+                    print(f'RETRY {case["id"]}: {ex}; network retry {network_failures}/{args.network_retries}',flush=True)
+                    needs_meta_check=True
+                    time.sleep(delay)
+                    continue
+                # Only an explicit transient provider failure is retried at this stage: no SQL
                 # has executed and the production pipeline failed closed.
                 # Each retry is a fresh model call, never a cached reference SQL.
                 temporary=(obj.get('validation')=='model_unavailable' and
                            'unavailable or timed out' in str(obj.get('answer','')).lower())
-                if not temporary or attempts>args.transient_retries:
+                if not temporary or provider_retries>=args.transient_retries:
                     break
-                time.sleep(min(3.0,1.5*attempts))
+                provider_retries+=1
+                time.sleep(min(3.0,1.5*provider_retries))
             ok,reason=score(case,obj)
             report={'id':case['id'],'question':case['question_en'],'pass':ok,
                     'reason':reason,'action':obj.get('action'), 'sql':obj.get('sql'),
@@ -141,22 +217,32 @@ def main():
                     'quality_review':obj.get('quality_review'),
                     'review_evidence':obj.get('review_evidence',[]),
                     'model_status':(obj.get('model_diagnostics') or {}).get('status'),
+                    'observed_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
                     'attempts':attempts, 'seconds':round(time.monotonic()-began,2)}
-        except (HTTPError,URLError,TimeoutError,OSError,http.client.HTTPException,ValueError) as ex:
-            disconnected=isinstance(ex,(URLError,TimeoutError,ConnectionError,http.client.RemoteDisconnected))
+        except NETWORK_ERRORS as ex:
+            disconnected=True
             report={'id':case['id'],'question':case['question_en'],'pass':False,
                     'reason':'HTTP/runtime error: '+str(ex),'seconds':round(time.monotonic()-began,2)}
         print(('PASS' if report['pass'] else 'FAIL'),case['id'],report['reason'][:115],flush=True)
         reports.append(report)
-        _write_report(out/'eval_progress.json',document('in_progress'))
+        _write_report(progress,document('in_progress'))
         if disconnected:
-            _write_report(out/'eval_partial.json',document('server_disconnected'))
-            print('Server connection lost. Partial results saved to reports/eval_partial.json.',file=sys.stderr)
+            _write_report(partial,document('server_disconnected'))
+            print(f'Evaluation interrupted. Partial results saved to {partial}.',file=sys.stderr)
             return 2
+    try:
+        final_meta=fetch_meta(base)
+        if any(final_meta.get(k)!=meta.get(k) for k in PROVENANCE_KEYS):
+            raise ValueError('Deployment changed during evaluation; start a fresh run')
+    except NETWORK_ERRORS as ex:
+        _write_report(partial,document('server_disconnected'))
+        print('Final deployment check failed; full report not replaced: '+str(ex),file=sys.stderr)
+        return 2
     doc=document('complete' if full_run else 'subset_complete')
     suffix='eval_report' if full_run else 'eval_subset_report'
     _write_report(out/(suffix+'.json'),doc)
     _write_report(out/(suffix+'.md'),doc,markdown=True)
+    _write_report(progress,doc)
     print(f"Results: {doc['passed']}/{doc['total']} ({doc['status']}); saved under {out}")
     return 1 if doc['passed']<len(cases) else 0
 

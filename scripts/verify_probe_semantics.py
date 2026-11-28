@@ -41,9 +41,14 @@ def main(argv=None):
     payload=json.loads(path.read_text(encoding='utf-8'))
     observed={case['id']:case for case in payload['probes']}
     passed=0
+    unavailable=0
     for name,query in REFERENCE_SQL.items():
         if name not in observed:raise SystemExit('Missing independent probe: '+name)
-        answer=observed[name]['response']
+        answer=observed[name].get('response')
+        if not isinstance(answer,dict):
+            unavailable+=1
+            print('NOT EVALUATED',name,observed[name].get('error','No HTTP response'))
+            continue
         expected=execute_readonly(query)
         actual=answer.get('rows',[])
         # Do not require unspecified row ordering; compare values and multiplicities.
@@ -54,7 +59,7 @@ def main(argv=None):
               and not answer.get('truncated'))
         print(('PASS' if okay else 'FAIL'),name,'observed=',len(actual),'independent=',len(expected['rows']))
         passed+=bool(okay)
-    print(f'Independent value-level checks: {passed}/{len(REFERENCE_SQL)}')
+    print(f'Independent value-level checks: {passed}/{len(REFERENCE_SQL)}; not evaluated: {unavailable}')
     print('These six hand-checked probes are not a general model-accuracy score.')
     return 0 if passed==len(REFERENCE_SQL) else 1
 

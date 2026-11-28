@@ -51,6 +51,14 @@ columns. Distinguish singular leader requests from plural lists. Never force
 a single result row merely because SQL used MAX or a high-scoring person exists.
 For unordered lists of several entities, do not arbitrarily pick one row. A
 stable tie-breaker is useful for ranked results.
+Use a consistent report column order: fixture identity (round/date/ID), readable
+subject and related labels, sample size or games played, main measures, then
+secondary differences and event timing. For score reports put home and away
+names before home and away scores. If several alternative entity predicates
+are OR-ed and a status or time filter applies to all, parenthesize the entire
+OR expression before AND. Do not introduce a numeric LIMIT on an unspecified
+ranking merely for presentation; complete rankings or true tied leaders are
+preferable within the execution safety limit.
 
 CLARIFICATION VERSUS ANSWERABILITY:
 A named, objectively measurable quantity is already a criterion. A request to

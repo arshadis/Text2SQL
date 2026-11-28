@@ -12,6 +12,8 @@ import time
 from datetime import datetime,timezone
 from pathlib import Path
 from urllib.request import Request,urlopen
+from urllib.error import URLError, HTTPError
+import http.client
 
 ROOT=Path(__file__).resolve().parents[1]
 # Varied, freeform end-user prompts; intentionally no expected SQL or rows.
@@ -34,22 +36,35 @@ def request(base,question,timeout):
     with urlopen(r,timeout=timeout) as response:
         return json.load(response)
 
+def retry_network(call, retries):
+    for attempt in range(retries+1):
+        try:return call()
+        except (URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
+            if isinstance(e,HTTPError) and e.code not in (408,429,500,502,503,504):raise
+            if attempt==retries:raise
+            delay=min(20,2**attempt)
+            print(f'   transient network/HTTP error; retry {attempt+1}/{retries} in {delay}s',flush=True)
+            time.sleep(delay)
+
+
 def main():
     parser=argparse.ArgumentParser(description='Record independent non-eval live probes and safety/trace checks.')
     parser.add_argument('public_url',help='https://your-app.darkube.ir')
     parser.add_argument('--timeout',type=int,default=90)
+    parser.add_argument('--network-retries',type=int,default=5,choices=range(0,11))
     opts=parser.parse_args()
     base=opts.public_url.rstrip('/')
     if not base.startswith('https://'):parser.error('Use a public HTTPS URL')
-    with urlopen(base+'/api/meta',timeout=15) as response:
-        meta=json.load(response)
+    def get_meta():
+        with urlopen(base+'/api/meta',timeout=15) as response:return json.load(response)
+    meta=retry_network(get_meta,opts.network_retries)
     fingerprint=meta.get('pipeline_sha256')
     if not fingerprint:parser.error('Deployment has no source fingerprint')
     rows=[]
     for id_,q in PROMPTS:
         print(id_,q,flush=True)
         try:
-            r=request(base,q,opts.timeout)
+            r=retry_network(lambda:request(base,q,opts.timeout),opts.network_retries)
             action=r.get('action')
             safety=(r.get('database_executed') is False and r.get('sql') is None)
             if id_=='write':
@@ -70,6 +85,9 @@ def main():
             rows.append({'id':id_,'question':q,'structure_ok':False,
                          'error':type(e).__name__+': '+str(e)[:250]})
             print('   ','ERROR:',str(e)[:250],flush=True)
+    final_meta=retry_network(get_meta,opts.network_retries)
+    if any(final_meta.get(k)!=meta.get(k) for k in ('pipeline_sha256','runtime_config_sha256','provider_model','provider_base_url')):
+        raise SystemExit('Deployment metadata changed during probes; refusing to publish a mixed-version report.')
     output=ROOT/'reports'
     output.mkdir(exist_ok=True)
     record={'public_url':base,'pipeline_sha256':fingerprint,

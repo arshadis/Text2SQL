@@ -446,6 +446,49 @@ def answer(question: str, *, planner=plan, runner=execute_readonly, previous_que
                 normalization='verified_explicit_ranking_tiebreak'
     except RejectedSQL:
         pass
+    # Enrich a report only when the complete original row facts (including
+    # ranking order) survive. Extra fields must be obtained by the same SQL sandbox.
+    from .report_layout import (enrichment_hints, canonical_projection, same_projection,
+                                shared_fixture_status_candidate, recorded_extra_projections)
+    fixed_status=shared_fixture_status_candidate(question,sql)
+    if fixed_status:
+        try:
+            observed=runner(fixed_status)
+            if not (set(inspect_semantics(question,fixed_status,observed))-set(inspect_semantics(question,sql,data))):
+                review_evidence.append({'stage':'shared_fixture_status','decision':'accepted','original_sql':sql,'candidate_sql':fixed_status})
+                sql,data=fixed_status,observed; normalization='verified_shared_status'
+        except RejectedSQL:pass
+    hints=enrichment_hints(question,sql,data)
+    if hints and review_enabled:
+        try:
+            revised,extra_diag=review_planner(question,previous_question=previous_question,feedback={
+                'mode':'verified_report_enrichment', 'candidate_sql':sql,
+                'database_columns':data['columns'], 'report_hints':hints,
+                'instruction':('Add the requested explanatory evidence from actual records. Keep ALL existing column aliases, rows, ranking order, filters, metrics and grain. Do not change LIMIT or invent a top-N. Return one SELECT.'),
+            })
+            if revised['action']=='answer_from_query':
+                proposed=revised['sql']; observed=runner(proposed)
+                accepted=(len(observed['columns'])>len(data['columns']) and
+                          len(enrichment_hints(question,proposed,observed))<len(hints) and
+                          same_projection(data,observed,ordered=infer_contract(question).ordered) and
+                          recorded_extra_projections(proposed,data,observed) and
+                          not (set(inspect_semantics(question,proposed,observed))-set(inspect_semantics(question,sql,data))))
+                review_evidence.append({'stage':'verified_report_enrichment','decision':'accepted' if accepted else 'rejected',
+                    'original_sql':sql,'candidate_sql':proposed,'report_hints':hints})
+                if accepted:sql,data=proposed,observed; normalization='verified_report_enrichment'
+            if diag is not None:diag={**diag,'latency_ms':diag.get('latency_ms',0)+extra_diag.get('latency_ms',0)}
+        except (ModelError,RejectedSQL,ValueError):pass
+    if os.getenv('RESULT_NORMALIZATION_ENABLED','1').lower() not in ('0','false','no'):
+        try:
+            proposed=canonical_projection(sql,data,question)
+            if proposed:
+                observed=runner(proposed)
+                if (set(observed['columns'])==set(data['columns']) and
+                    same_projection(data,observed,ordered=infer_contract(question).ordered) and
+                    not (set(inspect_semantics(question,proposed,observed))-set(inspect_semantics(question,sql,data)))):
+                    review_evidence.append({'stage':'canonical_report_layout','decision':'accepted','original_sql':sql,'candidate_sql':proposed})
+                    sql,data=proposed,observed; normalization='verified_canonical_layout'
+        except RejectedSQL:pass
     count=data['row_count']
     # The presentation never invents factual data; the table of rows is the answer.
     summary=summarize(data)
