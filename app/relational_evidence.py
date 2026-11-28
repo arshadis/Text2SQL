@@ -151,9 +151,10 @@ def _event(d,plan,question):
     # A goal-event detail report must distinguish its two club roles. Keep
     # original filters/timing. Fixture round/date are descriptive, not keys;
     # only replace their display when the user did not ask for them explicitly.
-    if 'own-goal event details' not in plan.requested_measures or d.distinct or d.suffix:return None
+    if 'own-goal event details' not in plan.requested_measures or d.distinct:return None
+    if d.suffix and not re.fullmatch(r'ORDER\s+BY\s+[\w. ,]+',d.suffix,re.I):return None
     obs=_alias(d,'goal'); fixture=_alias(d,'match'); person=_alias(d,'player')
-    if not all((obs,fixture,person)) or not _link(d,obs,'match_id',fixture,'match_id') or not _link(d,obs,'player_id',person,'player_id'):return None
+    if not all((obs,person)) or (fixture and not _link(d,obs,'match_id',fixture,'match_id')) or not _link(d,obs,'player_id',person,'player_id'):return None
     if not re.search(rf'\b{obs}\.is_own_goal\s*=\s*1\b',d.where,re.I):return None
     fields=[_field(e) for e in d.expressions]
     if any(f is None for f in fields):return None
@@ -173,12 +174,13 @@ def _event(d,plan,question):
             alias='ev_scorer_club';source+=f' JOIN team {alias} ON {alias}.team_id = {obs}.scorer_team_id'
         lang=next(f[1] for f in fields if f[0]==credit[0] and f[1] in ('name','name_fa'))
         additions.append(f'{alias}.{lang} AS scorer_team')
-    if not additions:return None
     # Check that every original fact is retained in a superset before shaping.
     superset=_query(d.expressions+additions,source,d.where)
     # Date/round remain if specifically requested; do not strip other fields.
     explicit_time=re.search(r'\b(?:rounds?|weeks?|dates?|days?|when|chronolog\w*)\b|هفته|تاریخ|زمان',question,re.I)
-    keep=[i for i,f in enumerate(fields) if explicit_time or f not in ((fixture,'round'),(fixture,'match_date'))]
+    explicit_half=re.search(r'\b(?:half|halves|periods?)\b|نیمه',question,re.I)
+    keep=[i for i,f in enumerate(fields) if (explicit_time or f not in ((fixture,'round'),(fixture,'match_date'))) and (explicit_half or f!=(obs,'half'))]
+    if not additions and len(keep)==len(fields):return None
     retained=[d.expressions[i] for i in keep]
     combined=retained+additions
     # Use known FK roles rather than column aliases for order.

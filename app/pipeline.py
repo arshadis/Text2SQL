@@ -500,9 +500,32 @@ def answer(question: str, *, planner=plan, runner=execute_readonly, previous_que
                     review_evidence.append({'stage':'canonical_report_layout','decision':'accepted','original_sql':sql,'candidate_sql':proposed})
                     sql,data=proposed,observed; normalization='verified_canonical_layout'
         except RejectedSQL:pass
+    # Apply a venue-specific relation when the model used overall standings.
+    from .leaderboard import venue_scoped_standings, verified_rank_preview
+    preview_n=None
+    if os.getenv('RESULT_NORMALIZATION_ENABLED','1').lower() not in ('0','false','no'):
+        try:
+            scoped=venue_scoped_standings(question,sql)
+            if scoped:
+                observed=runner(scoped)
+                before=set(inspect_semantics(question,sql,data))
+                after=set(inspect_semantics(question,scoped,observed))
+                if any('home/away-only point total' in x for x in before) and not after-before and not any('home/away-only point total' in x for x in after):
+                    review_evidence.append({'stage':'venue_scoped_standings','decision':'accepted','original_sql':sql,'candidate_sql':scoped})
+                    sql,data=scoped,observed; normalization='verified_venue_scope'
+            preview=verified_rank_preview(question,sql,data,runner)
+            if preview:
+                proposed,observed,preview_n=preview
+                review_evidence.append({'stage':'public_leaderboard_preview','decision':'accepted','display_limit':preview_n,'original_sql':sql,'candidate_sql':proposed})
+                sql,data=proposed,observed; normalization='verified_leaderboard_preview'
+        except RejectedSQL:pass
     count=data['row_count']
     # The presentation never invents factual data; the table of rows is the answer.
     summary=summarize(data)
+    if preview_n:
+        # Do not call a compact leaderboard the full ranking.
+        summary=summary.replace(f'جدول کامل شامل {str(preview_n).translate(str.maketrans("0123456789","۰۱۲۳۴۵۶۷۸۹"))} ردیف است.','')
+        summary+=f' پیش‌نمایش {preview_n} رتبه برتر طبق تنظیم نمایش سامانه؛ برای همه رتبه‌ها، «فهرست کامل» را درخواست کنید.'
     return result(intent=intent,action='answer_from_query',sql=sql,
                   model_diagnostics=diag,quality_review=review_status,
                   semantic_warnings=diagnostics(question,sql,data),review_evidence=review_evidence,
