@@ -177,7 +177,11 @@ def _event(d,plan,question):
     # Date/round remain if specifically requested; do not strip other fields.
     explicit_time=re.search(r'\b(?:rounds?|weeks?|dates?|days?|when|chronolog\w*)\b|هفته|تاریخ|زمان',question,re.I)
     explicit_half=re.search(r'\b(?:half|halves|periods?)\b|نیمه',question,re.I)
-    keep=[i for i,f in enumerate(fields) if (explicit_time or f not in ((fixture,'round'),(fixture,'match_date'))) and (explicit_half or f!=(obs,'half'))]
+    # Both calendar representations are fixture metadata, not event identity.
+    # Keep them in the verified superset and any WHERE filter; only shape the
+    # final projection when the question does not request fixture timing.
+    fixture_timing = {(fixture, key) for key in ('round', 'match_date', 'match_date_jalali')}
+    keep=[i for i,f in enumerate(fields) if (explicit_time or f not in fixture_timing) and (explicit_half or f!=(obs,'half'))]
     # A recorded event needs the two timing components even when stoppage
     # time happens to be zero. Do not derive either from formatted strings.
     for key in ('minute','added_time'):
