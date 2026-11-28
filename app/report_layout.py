@@ -57,7 +57,15 @@ def canonical_projection(sql, data, question=None):
     exprs=_projections(statement[first.end():end])
     if len(cols)<2 or len(set(cols))!=len(cols) or len(exprs)!=len(cols) or data.get('truncated'):return None
     if any(x.strip()=='*' or x.strip().endswith('.*') for x in exprs):return None
-    order=sorted(range(len(cols)),key=lambda i:_role(cols[i],[c.casefold() for c in cols],question))
+    # Exposure counts precede conditional outcome counts. Determine this
+    # from the SQL expression, not from an arbitrary alias or count value.
+    # Applicable to any simple report over a single event relation.
+    def projection_role(i):
+        e=exprs[i].strip()
+        if (len(cols)==2 and re.search(r'\b(?:SUM|COUNT)\s*\(\s*(?:CASE\b|[^()]*=)', ', '.join(exprs),re.I) and re.match(r'^COUNT\s*\(\s*(?:\*|(?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)\s*\)(?:\s|$)',e,re.I)):
+            return 30
+        return _role(cols[i],[c.casefold() for c in cols],question)
+    order=sorted(range(len(cols)),key=projection_role)
     if order==list(range(len(cols))):return None
     return statement[:first.end()]+', '.join(exprs[i].strip() for i in order)+' '+statement[end:]
 

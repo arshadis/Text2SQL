@@ -174,13 +174,18 @@ def _event(d,plan,question):
             alias='ev_scorer_club';source+=f' JOIN team {alias} ON {alias}.team_id = {obs}.scorer_team_id'
         lang=next(f[1] for f in fields if f[0]==credit[0] and f[1] in ('name','name_fa'))
         additions.append(f'{alias}.{lang} AS scorer_team')
-    # Check that every original fact is retained in a superset before shaping.
-    superset=_query(d.expressions+additions,source,d.where)
     # Date/round remain if specifically requested; do not strip other fields.
     explicit_time=re.search(r'\b(?:rounds?|weeks?|dates?|days?|when|chronolog\w*)\b|هفته|تاریخ|زمان',question,re.I)
     explicit_half=re.search(r'\b(?:half|halves|periods?)\b|نیمه',question,re.I)
     keep=[i for i,f in enumerate(fields) if (explicit_time or f not in ((fixture,'round'),(fixture,'match_date'))) and (explicit_half or f!=(obs,'half'))]
-    if not additions and len(keep)==len(fields):return None
+    # A recorded event needs the two timing components even when stoppage
+    # time happens to be zero. Do not derive either from formatted strings.
+    for key in ('minute','added_time'):
+        if (obs,key) not in fields:
+            if key in d.columns:return None
+            additions.append(f'{obs}.{key} AS {key}')
+    # Verify original facts against the enriched superset before shaping.
+    superset=_query(d.expressions+additions,source,d.where)
     retained=[d.expressions[i] for i in keep]
     combined=retained+additions
     # Use known FK roles rather than column aliases for order.

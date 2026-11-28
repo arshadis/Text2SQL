@@ -481,6 +481,7 @@ def answer(question: str, *, planner=plan, runner=execute_readonly, previous_que
     # Bounded schema-derived enrichment when the model did not add evidence.
     # No evaluator limits or gold SQL enter this path.
     from .relational_evidence import verified_relational_evidence
+    event_layout_verified=False
     if os.getenv('RESULT_NORMALIZATION_ENABLED','1').lower() not in ('0','false','no'):
         relational=verified_relational_evidence(question,sql,data,runner)
         if relational:
@@ -489,7 +490,8 @@ def answer(question: str, *, planner=plan, runner=execute_readonly, previous_que
                 review_evidence.append({'stage':'verified_relational_evidence','decision':'accepted','kind':kind,
                     'original_sql':sql,'candidate_sql':proposed})
                 sql,data=proposed,observed; normalization='verified_relational_evidence'
-    if os.getenv('RESULT_NORMALIZATION_ENABLED','1').lower() not in ('0','false','no'):
+                event_layout_verified=(kind=='event_key_and_roles')
+    if not event_layout_verified and os.getenv('RESULT_NORMALIZATION_ENABLED','1').lower() not in ('0','false','no'):
         try:
             proposed=canonical_projection(sql,data,question)
             if proposed:
