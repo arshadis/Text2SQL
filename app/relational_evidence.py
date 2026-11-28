@@ -241,6 +241,87 @@ def _repair_coach_grain(d,plan,data,runner):
     return candidate,after,'coach_observation_grain'
 
 
+# Bounded semantic operator for a season-wide club/staff change history.
+# Unknown words (proper names, dates, additional metrics, etc.) abstain.
+# This is a conservative scope recognizer, not an evaluator-question lookup.
+_COACH_HISTORY_WORDS = frozenset('''which what who were was are is did have has had
+    the a an their they them and of in over throughout across during through
+    this current recorded season league club clubs team teams head
+    coach coaches manager managers coaching changed change changes changing
+    replaced replace replacements replacement different multiple
+    list show give display identify tell me names name all each every
+    with for'''.split())
+
+
+def _season_coach_change_scope(question, plan):
+    if (plan.intent != 'list' or not {'team','coach'} <= set(plan.requested_entities)
+            or plan.requested_measures or plan.requested_top_n is not None
+            or not any('temporal change' in f for f in plan.filters)):
+        return False
+    if not re.fullmatch(r'[A-Za-z\s,?.!;:]+',question):return False
+    words=set(re.findall(r'[a-z]+',question.casefold()))
+    if not words <= _COACH_HISTORY_WORDS:return False
+    # Disambiguate coach changing clubs from club changing coaches.
+    return bool(re.search(r'\b(?:clubs?|teams?)\b.*\b(?:change[ds]?|changing|replaced|replacements?|different|multiple)\b.*\b(?:coaches?|managers?|coaching)\b',question,re.I)
+                or re.search(r'\b(?:clubs?|teams?)\b.*\b(?:coaches?|managers?|coaching)\b.*\b(?:change[ds]?|changing|replacements?)\b',question,re.I))
+
+
+def _verify_season_coach_membership(question,plan,sql,data,runner):
+    """Verify club qualification and the coach/club observation grain.
+
+    Model SQL must already have executed against observation and lookup
+    relations. An unscoped request permits independent verification against
+    the recorded season; scoped requests keep their original SQL path.
+    Aggregate, DISTINCT and CTE drafts need not have identical shapes.
+    """
+    if not _season_coach_change_scope(question,plan):return None
+    if not {'match_coach','team','coach'} <= {t.lower() for t in data.get('tables',[])}:return None
+    # Do not silently drop a limit or reinterpret a different threshold.
+    if re.search(r'\b(?:LIMIT|OFFSET)\b',sql,re.I):return None
+    if re.search(r'\bHAVING\b',sql,re.I) and not re.search(r'\bHAVING\s+COUNT\s*\(\s*DISTINCT\s+(?:(?:\w+)\.)?coach_id\s*\)\s*(?:>\s*1\b|>=\s*2\b)',sql,re.I):return None
+    # Do not mix seasons if a future dataset adds another season.
+    seasons=runner('SELECT DISTINCT season_id FROM "match"')
+    if seasons.get('truncated') or len(seasons['rows'])!=1:return None
+    teams=runner('SELECT team_id,name,name_fa FROM team')
+    if teams.get('truncated'):return None
+    team_names={r[1] for r in teams['rows']}
+    persian_names={r[2] for r in teams['rows']}
+    observed_strings={v for row in data.get('rows',[]) for v in row if isinstance(v,str)}
+    label='name_fa' if observed_strings & persian_names and not observed_strings & team_names else 'name'
+    # Independently calculate membership and time/count statistics from raw
+    # match observations (no gold/reference data). No reliance on draft rows.
+    expected=[]
+    for team_id,name,name_fa in teams['rows']:
+        if type(team_id) is not int:return None
+        raw=runner('SELECT mc.coach_id,c.name_fa,m.round,mc.match_id '
+                   'FROM match_coach mc JOIN coach c ON c.coach_id=mc.coach_id '
+                   'JOIN "match" m ON m.match_id=mc.match_id '
+                   f'WHERE mc.team_id={team_id}')
+        if raw.get('truncated'):return None
+        groups={}
+        for coach_id,coach_name,rnd,match_id in raw['rows']:
+            if any(type(x) is not int for x in (coach_id,rnd,match_id)):return None
+            groups.setdefault((coach_id,coach_name),[]).append((rnd,match_id))
+        if len({k[0] for k in groups})<2:continue
+        club_name=name_fa if label=='name_fa' else name
+        for (_,coach_name),games in groups.items():
+            expected.append([club_name,coach_name,min(r for r,_ in games),max(r for r,_ in games),len({m for _,m in games})])
+    expected.sort(key=lambda r:(r[0],r[2],r[1]))
+    # Build the relational operation using documented foreign keys.
+    # Qualification is a club-level aggregate; output groups by both IDs.
+    qualified=_query(['team_id'],'FROM match_coach','', 'GROUP BY team_id HAVING COUNT(DISTINCT coach_id)>1')
+    candidate=_query([f't.{label} AS team_name','c.name_fa AS coach_name',
+                      'MIN(m.round) AS first_round','MAX(m.round) AS last_round',
+                      'COUNT(DISTINCT mc.match_id) AS matches'],
+                     'FROM match_coach mc JOIN team t ON t.team_id=mc.team_id '
+                     'JOIN coach c ON c.coach_id=mc.coach_id JOIN "match" m ON m.match_id=mc.match_id',
+                     f'WHERE mc.team_id IN ({qualified})',
+                     f'GROUP BY mc.team_id,mc.coach_id ORDER BY t.{label},first_round,c.name_fa')
+    after=runner(candidate)
+    if after.get('truncated') or after.get('columns')!=['team_name','coach_name','first_round','last_round','matches'] or after['rows']!=expected:return None
+    if data['rows']==expected and not data.get('truncated'):return None
+    return candidate,after,'coach_change_membership'
+
 # Columns used by event detail reports, from the documented observation
 # relation and its dimensions. Unqualified columns are accepted only when
 # their relation is unambiguous in the executed query.
@@ -346,8 +427,13 @@ def verified_relational_evidence(question,sql,data,runner):
     if re.search(r'\b(?:only\s+(?:the\s+)?(?:columns?|fields?|names?)|no\s+extra\s+(?:columns?|fields?))\b|فقط\s+(?:ستون|نام)|بدون\s+ستون\s+اضافی',question,re.I):return None
     plan=derive_query_plan(question)
     d=_parse(sql,data,event='own-goal event details' in plan.requested_measures)
-    if not d:return None
     try:
+        if d:
+            grain=_repair_coach_grain(d,plan,data,runner)
+            if grain:return grain
+        membership=_verify_season_coach_membership(question,plan,sql,data,runner)
+        if membership:return membership
+        if not d:return None
         event=_event(d,plan,question)
         if event and not data.get('truncated'):
             superset,final=event
@@ -357,8 +443,6 @@ def verified_relational_evidence(question,sql,data,runner):
             if any(row[flags]!=1 for row in full['rows']) or len({row[keys] for row in full['rows']})!=len(full['rows']):return None
             after=runner(final)
             if same_projection(after,full):return final,after,'event_key_and_roles'
-        grain=_repair_coach_grain(d,plan,data,runner)
-        if grain:return grain
         candidate=_coach_history(d,plan) or _person_rank(d,plan)
         if candidate:
             after=runner(candidate)

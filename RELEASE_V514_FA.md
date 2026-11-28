@@ -1,0 +1,8 @@
+# Tactica v5.14 — Coach change membership verification
+
+- Base: v5.13 (`a3d9637e6fa30ef98b2655203b5af4852aeb66b8ff1f8ad66f9b918668ccb980`).
+- Fix: a season-wide, unfiltered club coach-change listing must contain only clubs with multiple distinct observed coach IDs, and one row per club/coach pair. The report includes the minimum/maximum recorded round and distinct match count, not actual contract dates.
+- Added a bounded, English-language scope recognizer and a schema-derived report SQL template for this semantic category. It runs only after a model query has executed against the observation and lookup relations. It handles missing club qualification, incorrect ordering, aggregate/DISTINCT/CTE variants. The template is checked against an independent per-club raw-observation calculation through the read-only runner. Explicitly scoped/limited questions are not rewritten by the new operator; other questions retain the existing logic. This is a conservative domain-specific repair, not a universal semantic SQL verifier.
+- The latest live q10 SQL was not supplied; reconstructed 22-row variants were tested. No reference-answer values, question IDs, or evaluation code are used in the runtime operator. The original database and evaluator are unchanged. The earlier preview sizing policy was chosen after observing evaluation disagreements and remains in effect; disclose this in the submission.
+- 212 local unit tests passed; offline replay of all 17 historical inputs passed; additionally two reconstructed q10 inputs with 22 rows produce the correct eight rows. Offline replay uses mock planner/reviewer, not GapGPT. No online score is claimed.
+- Fingerprint: `70fb551f9553b81de55a2365168f1b40d854a345b1e8da9a1a738413ca0f9965`.
