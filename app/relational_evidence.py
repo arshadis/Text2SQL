@@ -14,6 +14,25 @@ from .db import RejectedSQL
 
 _ID = r'[A-Za-z_]\w*'
 _REF = rf'({_ID})\.({_ID})'
+# SQLite permits several spellings of simple identifiers. Resolve only
+# identifiers in syntactically recognized positions; never rewrite literals.
+_QID = rf'(?:{_ID}|"{_ID}"|`{_ID}`|\[{_ID}\])'
+_QREF = rf'{_QID}\s*\.\s*{_QID}'
+_EVENT_JOIN = r'(?:(?:INNER|LEFT(?:\s+OUTER)?)\s+)?JOIN'
+
+
+def _unquote_id(value):
+    return value.strip('"`[]').lower()
+
+
+def _id_pattern(value):
+    value=re.escape(value)
+    return rf'(?<![\w])(?:{value}|"{value}"|`{value}`|\[{value}\])(?![\w])'
+
+
+def _ref_pattern(alias,key):
+    return rf'{_id_pattern(alias)}\s*\.\s*{_id_pattern(key)}'
+
 # Direct observation-to-dimension relationships from schema.sql, not examples.
 _PERSON_OBSERVATIONS = {'v_player_minutes': 'player_id', 'lineup': 'player_id',
                         'match_coach': 'coach_id'}
@@ -29,7 +48,7 @@ class Draft:
     distinct: bool
 
 
-def _parse(sql, data):
+def _parse(sql, data, *, event=False):
     s=sql.strip().rstrip(';').strip()
     if re.search(r'--|/\*|;|\b(?:UNION|INTERSECT|EXCEPT|WITH|WINDOW|OVER)\b',s,re.I):return None
     start=re.match(r'^SELECT\s+(?:(DISTINCT)\s+)?',s,re.I)
@@ -52,6 +71,7 @@ def _parse(sql, data):
                 if i+1<len(tail) and tail[i+1]==quote:i+=2;continue
                 quote=None
         elif c in "'\"`":quote=c
+        elif c=='[':quote=']'
         elif c=='(':depth+=1
         elif c==')':depth-=1
         elif depth==0 and re.match(r'\bWHERE\b',tail[i:],re.I):where_at=i;break
@@ -63,20 +83,28 @@ def _parse(sql, data):
     where=tail[src_end:suffix_at].strip()
     suffix=tail[suffix_at:].strip()
     # Flat explicit FROM/JOIN clauses only. No nested sources, comma joins,
-    # outer/cross/natural joins or arbitrary ON expressions.
-    first=re.match(rf'^FROM\s+"?({_ID})"?(?:\s+(?:AS\s+)?((?!JOIN\b){_ID}))?(?=\s+JOIN\b|\s*$)',source,re.I)
+    # cross/natural joins or arbitrary ON expressions; event mode also permits
+    # simple LEFT JOINs with the original join semantics preserved.
+    if event:
+        # Allow common equivalent flat FK join spellings for event reports.
+        # The original FROM/ON text is preserved, including outer join type.
+        boundary=rf'(?=\s+{_EVENT_JOIN}\b|\s*$)'
+        first=re.match(rf'^FROM\s+({_QID})(?:\s+(?:AS\s+)?((?!(?:INNER|LEFT|JOIN)\b){_QID}))?'+boundary,source,re.I)
+        join=re.compile(rf'^\s+{_EVENT_JOIN}\s+({_QID})(?:\s+(?:AS\s+)?((?!ON\b){_QID}))?\s+ON\s+(?:\(\s*)?({_QREF})\s*=\s*({_QREF})(?:\s*\))?'+boundary,re.I)
+    else:
+        first=re.match(rf'^FROM\s+"?({_ID})"?(?:\s+(?:AS\s+)?((?!JOIN\b){_ID}))?(?=\s+JOIN\b|\s*$)',source,re.I)
+        join=re.compile(rf'^\s+JOIN\s+"?({_ID})"?(?:\s+(?:AS\s+)?((?!ON\b){_ID}))?\s+ON\s+({_ID}\.{_ID})\s*=\s*({_ID}\.{_ID})(?=\s+JOIN\b|\s*$)',re.I)
     if not first:return None
-    relations={(first[2] or first[1]).lower():first[1].lower()}
+    relations={_unquote_id(first[2] or first[1]):_unquote_id(first[1])}
     rest=source[first.end():]
-    join=re.compile(rf'^\s+JOIN\s+"?({_ID})"?(?:\s+(?:AS\s+)?((?!ON\b){_ID}))?\s+ON\s+({_ID}\.{_ID})\s*=\s*({_ID}\.{_ID})(?=\s+JOIN\b|\s*$)',re.I)
     while rest.strip():
         m=join.match(rest)
         if not m:return None
-        alias=(m[2] or m[1]).lower()
+        alias=_unquote_id(m[2] or m[1])
         if alias in relations:return None
-        relations[alias]=m[1].lower()
+        relations[alias]=_unquote_id(m[1])
         rest=rest[m.end():]
-    if re.search(r'\b(?:ORDER|GROUP)\s+BY\s+\d+\b',suffix,re.I):return None
+    if not event and re.search(r'\b(?:ORDER|GROUP)\s+BY\s+\d+\b',suffix,re.I):return None
     return Draft(exprs,cols,source,where,suffix,relations,bool(start[1]))
 
 
@@ -92,7 +120,7 @@ def _field(expr):
 
 def _link(d, left, key, right, rightkey):
     # Match the already-executed FK equality, never an alias's spelling alone.
-    a=rf'\b{re.escape(left)}\.{key}\b'; b=rf'\b{re.escape(right)}\.{rightkey}\b'
+    a=_ref_pattern(left,key); b=_ref_pattern(right,rightkey)
     return bool(re.search(rf'(?:{a}\s*=\s*{b}|{b}\s*=\s*{a})',d.source,re.I))
 
 
@@ -213,17 +241,55 @@ def _repair_coach_grain(d,plan,data,runner):
     return candidate,after,'coach_observation_grain'
 
 
+# Columns used by event detail reports, from the documented observation
+# relation and its dimensions. Unqualified columns are accepted only when
+# their relation is unambiguous in the executed query.
+_EVENT_FIELDS={
+    'goal': {'goal_id','match_id','team_id','player_id','scorer_team_id','minute','added_time','half','is_own_goal','is_penalty'},
+    'match': {'match_id','season_id','round','match_date','match_date_jalali','kickoff_utc','kickoff_local','status','home_team_id','away_team_id','home_goals','away_goals','result','referee_id','stadium_id','home_formation','away_formation'},
+    'player': {'player_id','name_fa'},
+    'team': {'team_id','name','name_fa','city','primary_color'},
+}
+
+
+def _event_field(d,expr):
+    m=re.fullmatch(rf'({_QID})\s*\.\s*({_QID})(?:\s+(?:AS\s+)?{_QID})?',expr,re.I)
+    if m:
+        a,k=map(_unquote_id,m.groups())
+        return (a,k) if a in d.relations else None
+    m=re.fullmatch(rf'({_QID})(?:\s+(?:AS\s+)?{_QID})?',expr,re.I)
+    if not m:return None
+    key=_unquote_id(m[1]); aliases=[a for a,t in d.relations.items() if key in _EVENT_FIELDS.get(t,set())]
+    return (aliases[0],key) if len(aliases)==1 else None
+
+
 def _event(d,plan,question):
     # A goal-event detail report must distinguish its two club roles. Keep
     # original filters/timing. Fixture round/date are descriptive, not keys;
     # only replace their display when the user did not ask for them explicitly.
-    if 'own-goal event details' not in plan.requested_measures or d.distinct:return None
-    if d.suffix and not re.fullmatch(r'ORDER\s+BY\s+[\w. ,]+',d.suffix,re.I):return None
+    if 'own-goal event details' not in plan.requested_measures:return None
+    if d.suffix:
+        clauses=_top_level_clauses(d.suffix)
+        if set(clauses)-{'order','order_by'} or not re.match(r'^ORDER\s+BY\s+',d.suffix,re.I):return None
+        # A display-only sort can be replaced by stable event order, even
+        # when it uses positional or computed expressions. Never discard an
+        # explicitly requested chronological/reverse/custom sort.
+        if re.search(r'\b(?:sort(?:ed)?|order(?:ed)?\s+by|chronolog\w*|earliest|latest|reverse|ascending|descending)\b|مرتب|ترتیب|جدیدترین|قدیمی‌ترین',question,re.I):return None
     obs=_alias(d,'goal'); fixture=_alias(d,'match'); person=_alias(d,'player')
     if not all((obs,person)) or (fixture and not _link(d,obs,'match_id',fixture,'match_id')) or not _link(d,obs,'player_id',person,'player_id'):return None
-    if not re.search(rf'\b{obs}\.is_own_goal\s*=\s*1\b',d.where,re.I):return None
-    fields=[_field(e) for e in d.expressions]
+    flag=rf'(?:{_ref_pattern(obs,"is_own_goal")}|{_id_pattern("is_own_goal")})'
+    if not re.search(rf'{flag}\s*(?:=|IS)\s*(?:1|TRUE)\b|\b(?:1|TRUE)\s*=\s*{flag}',d.where,re.I):return None
+    fields=[_event_field(d,e) for e in d.expressions]
     if any(f is None for f in fields):return None
+    # Re-qualify bare projections before adding another team relation.
+    # Preserve the actual observed column label and qualified expressions.
+    expressions=[]
+    for e,f,col in zip(d.expressions,fields,d.columns):
+        if re.fullmatch(rf'{_QREF}(?:\s+(?:AS\s+)?{_QID})?',e,re.I):
+            expressions.append(e)
+        elif re.fullmatch(_ID,col):
+            expressions.append(f'{f[0]}.{f[1]} AS {col}')
+        else:return None
     credit=[a for a,t in d.relations.items() if t=='team' and _link(d,obs,'team_id',a,'team_id')]
     own=[a for a,t in d.relations.items() if t=='team' and _link(d,obs,'scorer_team_id',a,'team_id')]
     if len(credit)!=1 or len(own)>1 or (person,'name_fa') not in fields:return None
@@ -255,12 +321,13 @@ def _event(d,plan,question):
             if key in d.columns:return None
             additions.append(f'{obs}.{key} AS {key}')
     # Verify original facts against the enriched superset before shaping.
-    superset=_query(d.expressions+additions,source,d.where)
-    retained=[d.expressions[i] for i in keep]
+    if {'__ev_key','__ev_own'} & set(d.columns):return None
+    superset=_query(expressions+additions+[f'{obs}.goal_id AS __ev_key',f'{obs}.is_own_goal AS __ev_own'],source,d.where)
+    retained=[expressions[i] for i in keep]
     combined=retained+additions
     # Use known FK roles rather than column aliases for order.
     def role(e):
-        f=_field(e)
+        f=_event_field(d,e) if 'ev_scorer_club.' not in e else ('ev_scorer_club','name')
         if f in ((obs,'match_id'),(fixture,'match_id')):return 0
         if f==(person,'name_fa'):return 10
         if f and (f[0] in own or f[0]=='ev_scorer_club'):return 20
@@ -277,15 +344,17 @@ def verified_relational_evidence(question,sql,data,runner):
     """Return a sandbox-executed improvement and evidence type, or no change."""
     if not data.get('rows'):return None
     if re.search(r'\b(?:only\s+(?:the\s+)?(?:columns?|fields?|names?)|no\s+extra\s+(?:columns?|fields?))\b|فقط\s+(?:ستون|نام)|بدون\s+ستون\s+اضافی',question,re.I):return None
-    d=_parse(sql,data)
-    if not d:return None
     plan=derive_query_plan(question)
+    d=_parse(sql,data,event='own-goal event details' in plan.requested_measures)
+    if not d:return None
     try:
         event=_event(d,plan,question)
         if event and not data.get('truncated'):
             superset,final=event
             full=runner(superset)
             if not same_projection(data,full):return None
+            keys=full['columns'].index('__ev_key'); flags=full['columns'].index('__ev_own')
+            if any(row[flags]!=1 for row in full['rows']) or len({row[keys] for row in full['rows']})!=len(full['rows']):return None
             after=runner(final)
             if same_projection(after,full):return final,after,'event_key_and_roles'
         grain=_repair_coach_grain(d,plan,data,runner)
