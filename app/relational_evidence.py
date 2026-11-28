@@ -147,6 +147,72 @@ def _coach_history(d,plan):
     return _query(exprs,source,d.where,f'GROUP BY {obs}.team_id, {obs}.coach_id ORDER BY {club}.{next(f[1] for f in fields if f[0]==club)}, first_round, {coach}.name_fa')
 
 
+def _repair_coach_grain(d,plan,data,runner):
+    """Repair a bare coach label collapsed by a team-only change aggregate.
+
+    This is a grain correction, not ordinary same-cardinality enrichment.
+    Qualify clubs at club grain, then recover each observed coach/club pair.
+    Validate the expanded report against raw observations, independently of
+    the proposed aggregate and without using any reference-answer rows.
+    """
+    if (d.distinct or len(d.expressions)!=2 or data.get('truncated')
+            or plan.intent=='rank' or 'coach' not in plan.requested_entities
+            or not any('temporal change' in f for f in plan.filters)):
+        return None
+    obs=_alias(d,'match_coach'); coach=_alias(d,'coach'); club=_alias(d,'team')
+    fixture=_alias(d,'match')
+    if not all((obs,coach,club)) or len(d.relations)!=(4 if fixture else 3):return None
+    if not (_link(d,obs,'coach_id',coach,'coach_id') and _link(d,obs,'team_id',club,'team_id')):return None
+    if fixture and not _link(d,obs,'match_id',fixture,'match_id'):return None
+    if not fixture and not _unused(d,'ev_match'):return None
+    fields=[_field(e) for e in d.expressions]
+    if set(fields) not in ({(coach,'name_fa'),(club,'name')},{(coach,'name_fa'),(club,'name_fa')}):return None
+    # The predicate is explicit in the model's SQL. Do not invent a threshold,
+    # drop a LIMIT or rewrite a differently scoped change question.
+    group=rf'GROUP\s+BY\s+(?:{obs}|{club})\.team_id\s+HAVING\s+COUNT\s*\(\s*DISTINCT\s+(?:{obs}|{coach})\.coach_id\s*\)\s*>\s*1'
+    if not re.fullmatch(group,d.suffix,re.I):return None
+    club_idx=next(i for i,f in enumerate(fields) if f[0]==club)
+    coach_idx=1-club_idx
+    club_field=f'{club}.{fields[club_idx][1]}'
+    coach_field=f'{coach}.name_fa'
+    source=d.source if fixture else d.source+f' JOIN "match" ev_match ON ev_match.match_id = {obs}.match_id'
+    fixture=fixture or 'ev_match'
+    # Use the same observation scope in qualification and reporting.
+    qualified=_query([f'{obs}.team_id'],d.source,d.where,d.suffix)
+    where=f'WHERE ({d.where[5:].strip()}) AND ' if d.where else 'WHERE '
+    where+=f'{obs}.team_id IN ({qualified})'
+    exprs=[d.expressions[club_idx],d.expressions[coach_idx],
+           f'MIN({fixture}.round) AS first_round',f'MAX({fixture}.round) AS last_round',
+           f'COUNT(DISTINCT {obs}.match_id) AS matches']
+    candidate=_query(exprs,source,where,f'GROUP BY {obs}.team_id, {obs}.coach_id ORDER BY {club_field}, first_round, {coach_field}')
+    after=runner(candidate)
+    if after.get('truncated') or after.get('columns')!=[d.columns[club_idx],d.columns[coach_idx],'first_round','last_round','matches']:return None
+    # Verify both the qualifying club set and every coach's raw match records.
+    # Per-club reads avoid the global row cap; any truncation rejects repair.
+    clubs=runner(qualified)
+    if clubs.get('truncated') or len(clubs['rows'])!=len(data['rows']):return None
+    expected=[]; club_names=set()
+    for (team_id,) in clubs['rows']:
+        if type(team_id) is not int:return None
+        raw_where=f'WHERE ({d.where[5:].strip()}) AND ' if d.where else 'WHERE '
+        raw_where+=f'{obs}.team_id = {team_id}'
+        raw=runner(_query([club_field,coach_field,f'{obs}.coach_id',f'{fixture}.round',f'{obs}.match_id'],source,raw_where))
+        if raw.get('truncated'):return None
+        grouped={}
+        for team_name,coach_name,coach_id,rnd,match_id in raw['rows']:
+            if type(rnd) is not int or type(match_id) is not int:return None
+            key=(team_name,coach_name,coach_id)
+            grouped.setdefault(key,[]).append((rnd,match_id))
+        if len(grouped)<2 or len({key[0] for key in grouped})!=1:return None
+        for (team_name,coach_name,_),matches in grouped.items():
+            club_names.add(team_name)
+            expected.append([team_name,coach_name,min(r for r,_ in matches),max(r for r,_ in matches),len({m for _,m in matches})])
+    if len(club_names)!=len(clubs['rows']) or club_names!={r[club_idx] for r in data['rows']}:return None
+    if not {(r[club_idx],r[coach_idx]) for r in data['rows']}<={(r[0],r[1]) for r in expected}:return None
+    if after['rows']!=sorted(expected,key=lambda r:(r[0],r[2],r[1])):return None
+    return candidate,after,'coach_observation_grain'
+
+
 def _event(d,plan,question):
     # A goal-event detail report must distinguish its two club roles. Keep
     # original filters/timing. Fixture round/date are descriptive, not keys;
@@ -222,6 +288,8 @@ def verified_relational_evidence(question,sql,data,runner):
             if not same_projection(data,full):return None
             after=runner(final)
             if same_projection(after,full):return final,after,'event_key_and_roles'
+        grain=_repair_coach_grain(d,plan,data,runner)
+        if grain:return grain
         candidate=_coach_history(d,plan) or _person_rank(d,plan)
         if candidate:
             after=runner(candidate)
