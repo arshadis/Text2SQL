@@ -73,9 +73,12 @@ def inspect(question: str, sql: str, data: dict, *, explicit_limit: int | None =
         issues.append('The match-score output includes a fixture with NULL final scores; exclude unplayed fixtures before reporting a final result.')
 
     # COUNT(boolean) counts non-NULL values, including FALSE, in SQLite.
-    from .aggregate_repair import conditional_count_candidate
+    from .aggregate_repair import conditional_count_candidate, venue_points_candidate, VENUE_POINTS_ISSUE
     if conditional_count_candidate(question, sql):
         issues.append('Conditional COUNT counts false non-NULL predicates too; count only TRUE via CASE WHEN, not COUNT(boolean).')
+
+    if venue_points_candidate(question, sql):
+        issues.append(VENUE_POINTS_ISSUE)
 
     # Overall-league standings cannot be used as a *venue-specific* points
     # measure simply by filtering the list of clubs present at that venue.

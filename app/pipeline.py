@@ -364,7 +364,7 @@ def answer(question: str, *, planner=plan, runner=execute_readonly, previous_que
         'goalkeeper position', 'starting goalkeeper', 'clean sheet reports',
         'BOTH match_id and team_id', 'goals_against=0',
         'games played at a stadium', 'is_own_goal=1', 'Conditional COUNT',
-        'fixture sides', 'physically played fixtures',
+        'fixture sides', 'physically played fixtures', 'Venue-specific points violate football scoring',
     )
     before_hard=[v for v in inspect_semantics(question,sql,data)
                  if any(clue.lower() in v.lower() for clue in hard_issue_clues)]
@@ -515,6 +515,22 @@ def answer(question: str, *, planner=plan, runner=execute_readonly, previous_que
                 if any('home/away-only point total' in x for x in before) and not after-before and not any('home/away-only point total' in x for x in after):
                     review_evidence.append({'stage':'venue_scoped_standings','decision':'accepted','original_sql':sql,'candidate_sql':scoped})
                     sql,data=scoped,observed; normalization='verified_venue_scope'
+            # A model repair can still use an incorrect CASE truth table.
+            # Correct only the recognized points expression; retain all other
+            # clauses and execute again through the read-only sandbox.
+            from .aggregate_repair import venue_points_candidate, VENUE_POINTS_ISSUE
+            scored=venue_points_candidate(question,sql)
+            if scored:
+                observed=runner(scored)
+                before=set(inspect_semantics(question,sql,data))
+                after=set(inspect_semantics(question,scored,observed))
+                if (VENUE_POINTS_ISSUE in before and VENUE_POINTS_ISSUE not in after
+                    and not after-before and not observed.get('truncated')
+                    and observed.get('columns')==data.get('columns')):
+                    review_evidence.append({'stage':'verified_venue_points_truth_table','decision':'accepted',
+                        'original_sql':sql,'candidate_sql':scored,
+                        'original_issues':sorted(before),'candidate_issues':sorted(after)})
+                    sql,data=scored,observed; normalization='verified_venue_points'
             preview=verified_rank_preview(question,sql,data,runner)
             if preview:
                 proposed,observed,preview_n=preview
